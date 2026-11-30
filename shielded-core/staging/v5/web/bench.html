@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>v5 proving benchmark</title>
+</head>
+<body>
+<!-- Proves the v5 statement in this tab (single-threaded wasm),
+     then in a module Web Worker, and posts the timings to /result?tag=... (scripts/browser-bench.sh). -->
+<pre id="out">running…</pre>
+<script type="module">
+import { load } from "./js/lathen-v5.mjs";
+const q = new URLSearchParams(location.search);
+const tag = q.get("tag") || "v5";
+const reps = Number(q.get("reps") || 7);
+const names = (q.get("names") || "transfer-with-change,private-exchange-with-change-role0,pool-buy-with-fee,issuance-two-outputs").split(",");
+const out = document.getElementById("out");
+const log = (s) => (out.textContent += "\n" + s);
+const median = (a) => { const s = [...a].sort((x, y) => x - y); return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2; };
+const fromHex = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
+const result = { tag, userAgent: navigator.userAgent, hardwareConcurrency: navigator.hardwareConcurrency, reps, crossOriginIsolated, main: {}, worker: {} };
+try {
+  const valid = await (await fetch("./vectors/valid.json")).json();
+  const wit = Object.fromEntries(valid.vectors.map((v) => [v.name, v.witness_hex]));
+  const t0 = performance.now();
+  const v5 = await load();
+  result.loadMs = performance.now() - t0;
+  result.circuitId = v5.circuitId;
+  for (const n of names) {
+    const w = fromHex(wit[n]);
+    const prove = [], verify = [];
+    let size = 0;
+    v5.prove(w); // warm-up
+    for (let i = 0; i < reps; i++) {
+      const a = performance.now();
+      const p = v5.prove(w);
+      const b = performance.now();
+      const r = v5.verify(p.journal, p.proof);
+      const c = performance.now();
+      if (!r.ok) throw new Error("own proof refused: " + r.reason);
+      prove.push(b - a); verify.push(c - b); size = p.proof.length;
+    }
+    result.main[n] = { proveMs: prove, verifyMs: verify, proveMedian: median(prove), proveMin: Math.min(...prove), proveMax: Math.max(...prove), verifyMedian: median(verify), proofBytes: size };
+    log(`${n}: prove median ${median(prove).toFixed(1)} ms [${Math.min(...prove).toFixed(1)}, ${Math.max(...prove).toFixed(1)}], verify ${median(verify).toFixed(1)} ms`);
+  }
+  result.main.wasmMemoryBytes = v5.memoryBytes();
+  if (performance.memory) result.main.jsHeapUsed = performance.memory.usedJSHeapSize;
+  // the same in a module Worker
+  const worker = new Worker("./web/bench-worker.mjs", { type: "module" });
+  result.worker = await new Promise((res, rej) => {
+    worker.onmessage = (e) => (e.data.error ? rej(new Error(e.data.error)) : res(e.data));
+    worker.onerror = (e) => rej(new Error(e.message));
+    worker.postMessage({ witnesses: names.map((n) => [n, wit[n]]), reps });
+  });
+  for (const [n, r] of Object.entries(result.worker.byName)) log(`worker ${n}: prove median ${r.proveMedian.toFixed(1)} ms [${r.proveMin.toFixed(1)}, ${r.proveMax.toFixed(1)}]`);
+} catch (e) {
+  result.error = String(e && e.stack || e);
+  log("ERROR " + result.error);
+}
+await fetch(`/result?tag=${encodeURIComponent(tag)}`, { method: "POST", body: JSON.stringify(result) });
+log("posted");
+</script>
+</body>
+</html>
